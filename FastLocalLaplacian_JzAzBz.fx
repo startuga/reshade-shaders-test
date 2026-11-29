@@ -43,14 +43,15 @@
 //     (including pure primaries) pass through intact with 0 LSB shift while newly out-of-gamut
 //     excursions roll off smoothly.
 //   - 4-slice-per-pack MRT/UAV layout (8 / 12 / 16 slices) with Catmull-Rom cubic slice
-//     interpolation (>70 dB PSNR vs exact O(N^2) Local Laplacian Filtering at 16 slices),
+//     interpolation (~70 dB PSNR in Smooth Gaussian-Tanh mode at SDR / ~1000-nit slice density),
 //     vectorized float4 SIMD remapping, and Compute Shader + 1D groupshared LDS acceleration
-//     on D3D11/D3D12/OpenGL 4.3+/Vulkan (automatic Pixel Shader fallback on D3D9/D3D10/GL<4.3):
+//     on ReShade 4.9+ D3D11/D3D12/OpenGL 4.3+/Vulkan (auto Pixel Shader fallback otherwise):
 //       * Fused CS_ReduceR01 (10.6 KB LDS): eliminates H1_R VRAM (-265 MB at 4K) & -37.5% remap ALU
 //       * Separable 5+5 LDS pyramid reductions (G1..G7 & G1_R..G8_R): 4.0x fewer VRAM fetches
 //       * Fused CS_ToJzAzBz_Peak + LDS tree reduction: 7 passes -> 3 passes, 0 re-read of JzAzBz
 //   - Configurable FP16 storage via FLLF_FP16_MODE (0 = Full 32F default; 1 = Safe Hybrid RGBA16F
-//     preserving RGBA32F TexJzAzBz for HDR10 Rec.2020 with <=0.008 PQ LSB error; 2 = Full 16F SDR).
+//     preserving RGBA32F TexJzAzBz for HDR10 Rec.2020: ~0.04-0.06 PQ LSB at default detail settings,
+//     ~0.2-0.8 LSB under strong large-scale/tone adjustments; 2 = Full 16F SDR-oriented).
 //   - Approximate 4K VRAM (K=16, L=9): ~332 MB (Compute 32F) / ~233 MB (Compute Hybrid 16F) /
 //     ~598 MB (PS fallback 32F).
 // =================================================================================================
@@ -78,15 +79,16 @@
 // Internal working buffer floating-point precision mode:
 //   0 = Full 32-bit float (RGBA32F / R32F everywhere — default, maximum precision)
 //   1 = Safe Hybrid RGBA16F (Delta slice & pyramid buffers in 16F; TexJzAzBz & Peak stay 32F;
-//       <=0.008 PQ 10-bit LSB error, 100% safe for HDR10 Rec.2020, cuts VRAM by ~30% extra)
+//       ~0.04-0.06 PQ 10-bit LSB at default detail settings, ~0.2-0.8 LSB under strong large-scale
+//       or highlight/shadow tone adjustments — well below +/-1 LSB dither; HDR10 Rec.2020 safe)
 //   2 = Full RGBA16F (lowest VRAM; safe for 8-bit SDR <=0.24 LSB, NOT recommended for HDR10 Rec.2020)
 #ifndef FLLF_FP16_MODE
     #define FLLF_FP16_MODE 0
 #endif
 
 // Compute Shader + LDS (groupshared) acceleration (0.0 quality loss vs Pixel Shader path):
-//   1 = Enabled on D3D11 / D3D12 / OpenGL 4.3+ / Vulkan (eliminates H1_R, 4x fewer pyramid fetches)
-//   0 = Force Pixel Shader fallback (auto-selected on D3D9 / D3D10 / OpenGL < 4.3)
+//   1 = Enabled on ReShade 4.9+ with D3D11 / D3D12 / OpenGL 4.3+ / Vulkan
+//   0 = Force Pixel Shader fallback (auto-selected on D3D9 / D3D10 / OpenGL < 4.3 / ReShade < 4.9)
 #ifndef FLLF_USE_COMPUTE
     #define FLLF_USE_COMPUTE 1
 #endif
@@ -95,7 +97,7 @@
 // Internal Preprocessor Validation & Helpers (leading underscore hides them from ReShade UI)
 // -------------------------------------------------------------------------------------------------
 
-#if (((__RENDERER__ >= 0xb000) && (__RENDERER__ < 0x10000)) || (__RENDERER__ >= 0x14300)) && (FLLF_USE_COMPUTE != 0)
+#if defined(__RESHADE__) && (__RESHADE__ >= 40900) && (((__RENDERER__ >= 0xb000) && (__RENDERER__ < 0x10000)) || (__RENDERER__ >= 0x14300)) && (FLLF_USE_COMPUTE != 0)
     #define _FLLF_COMPUTE 1
 #else
     #define _FLLF_COMPUTE 0
@@ -2132,7 +2134,7 @@ namespace FLLF_JzAzBz
             float4 raw = _FLLF_FETCH(SampBackBuffer, p, int2(_FLLF_W0, _FLLF_H0));
             float3 jab = BackBufferToJzAzBz(raw.rgb);
             tex2Dstore(StorJzAzBz, p, float4(jab, raw.a));
-            v = max(jab.r, 0.0f);
+            v = (jab.r > 0.0f && jab.r <= 1.0e6f) ? jab.r : 0.0f;
         }
 
         // Uniform control flow for all 256 threads in parallel top-2 tree reduction
@@ -2205,10 +2207,13 @@ namespace FLLF_JzAzBz
             if (AutoDetectHDRPeak && GetActiveColorSpace() != 1)
             {
                 float rawPeak = s_pk1[0] * 1.005f;
+                if (!(rawPeak >= 0.0f && rawPeak <= 1.0e6f))
+                    rawPeak = 0.0f;
                 float floorJz = max(LuminanceNitsToJz(HDRPaperWhiteNits), 0.10f);
                 float target  = clamp(max(rawPeak, floorJz), floorJz, 1.0f - JZ_D0);
                 float prev    = _FLLF_FETCH(SampPeakPrev, int2(0, 0), int2(1, 1)).r;
-                if (prev <= 1.0e-6f || prev > 1.0f)
+                // Negated in-range check also catches NaN (IEEE 754: !(false) == true) without isnan()
+                if (!(prev > 1.0e-6f && prev <= 1.0f))
                 {
                     res = target;
                 }
@@ -2592,10 +2597,13 @@ namespace FLLF_JzAzBz
         if (AutoDetectHDRPeak && GetActiveColorSpace() != 1)
         {
             float rawPeak = _FLLF_FETCH(SampPeak4, int2(0, 0), int2(1, 1)).r * 1.005f;
+            if (!(rawPeak >= 0.0f && rawPeak <= 1.0e6f))
+                rawPeak = 0.0f;
             float floorJz = max(LuminanceNitsToJz(HDRPaperWhiteNits), 0.10f);
             float target  = clamp(max(rawPeak, floorJz), floorJz, 1.0f - JZ_D0);
             float prev    = _FLLF_FETCH(SampPeakPrev, int2(0, 0), int2(1, 1)).r;
-            if (prev <= 1.0e-6f || prev > 1.0f)
+            // Negated in-range check also catches NaN (IEEE 754: !(false) == true) without isnan()
+            if (!(prev > 1.0e-6f && prev <= 1.0f))
             {
                 res = target;
             }

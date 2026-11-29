@@ -37,10 +37,10 @@
 //     range, zero-padded outside [0, 31] for exact shadow/highlight symmetry), plus C2 non-negative
 //     Cubic B-Spline range slicing (zero weight overshoot).
 //   - Multi-Scale Bilateral-Grid-Guided FLLF: replaces smeared linear Gaussian guide pyramids with
-//     edge-preserving 3D Bilateral Grid guides B_0..B_7, reducing residual HDR step-edge halos by
-//     >300x compared to classic Gaussian-guided FLLF (undershoot/overshoot ~0.0000).
+//     edge-preserving 3D Bilateral Grid guides B_0..B_7, dramatically suppressing cross-edge guide
+//     bleeding and residual step-edge halos (>100x lower on sharp step edges in Smooth Gaussian-Tanh).
 //   - Up to 32 FLLF Jz intensity slices (8 RGBA32F MRTs, RenderTarget0..7) with Catmull-Rom cubic
-//     interpolation -> 93.03 dB PSNR (<0.00008 max error) vs exact O(N^2) Local Laplacian Filtering.
+//     interpolation (~93 dB PSNR vs exact LLF in Smooth Gaussian-Tanh mode at ~1000-nit / SDR density).
 //   - Integrated Bilateral Grid Pre-Denoise (suppresses sensor/dither noise before FLLF enhancement),
 //     Halo-Free Bilateral Micro-Detail, and Durand-Dorsey Bilateral Base HDR Tone Compression.
 //   - Full 5th-order dual-end log1p/expm1 stabilized PQ/Jz transfer (|u|, w < 0.05 -> <3.5e-7
@@ -49,18 +49,19 @@
 //     relative tolerance (0 LSB shift on unchanged primaries + dark-HDR protection), temporally
 //     smoothed per-frame HDR peak detection (~0.1s attack / ~1.0s release, 1-px spark rejection),
 //     Linear Luminance Ratio option, and Unrestricted Wide Gamut mode beyond Rec.2020 on scRGB.
-//   - Compute Shader + 1D groupshared LDS + float4 SIMD acceleration on D3D11/D3D12/OpenGL 4.3+/
-//     Vulkan (automatic Pixel Shader fallback on D3D9/D3D10/GL<4.3) with 0.0 quality loss:
+//   - Compute Shader + 1D groupshared LDS + float4 SIMD acceleration on ReShade 4.9+ D3D11/D3D12/
+//     OpenGL 4.3+/Vulkan (auto Pixel Shader fallback otherwise) with 0.0 quality loss:
 //       * Fused CS_ReduceR01 (10.6 KB LDS): eliminates H1_R VRAM (-531 MB at 4K) & -37.5% remap ALU
 //       * CS_BG_Splat (1.68 KB LDS): 25.9x fewer VRAM fetches of TexJzAzBz; bit-exact float32 splat
 //       * CS_BG_BlurX/Y (1.38 KB LDS) & CS_BG_BlurZ (4.1 KB LDS): up to 17x / 16x fewer VRAM fetches
 //       * LDS separable 5+5 reductions (BG_S1..S5 & G1_R..G8_R): 4.0x fewer VRAM fetches
 //       * Fused CS_ToJzAzBz_Peak + LDS tree reduction: 7 passes -> 3 passes, 0 re-read of JzAzBz
 //   - Configurable FP16 storage via FLLF_BG_FP16_MODE (0 = Full 32F default; 1 = Safe Hybrid
-//     RGBA16F keeping TexJzAzBz, TexB0 & Peak in 32F while Delta slices & BG atlases use 16F;
-//     2 = Full 16F SDR-oriented).
-//   - Approximate 4K VRAM (K=32, L=9): ~897 MB (Compute 32F) / ~549 MB (Compute Hybrid 16F) /
-//     ~1.43 GB (PS fallback 32F).
+//     RGBA16F keeping TexJzAzBz, TexB0 & Peak in 32F while Delta slices & BG atlases use 16F:
+//     ~0.04-0.06 PQ LSB at default detail settings, up to ~0.3-1.0 LSB under strong tone/base
+//     adjustments; 2 = Full 16F SDR-oriented).
+//   - Approximate 4K VRAM (K=32, L=9): ~919 MB (Compute 32F) / ~560 MB (Compute Hybrid 16F) /
+//     ~1.45 GB (PS fallback 32F).
 // =================================================================================================
 
 // -------------------------------------------------------------------------------------------------
@@ -68,7 +69,7 @@
 // -------------------------------------------------------------------------------------------------
 
 // Number of FLLF Jz intensity slices.
-// Valid values: 16 (4 packs, ~68 dB PSNR), 24 (6 packs, ~82 dB PSNR), 32 (8 packs, ~93 dB PSNR).
+// Valid values: 16 (4 packs, ~70 dB), 24 (6 packs, ~83 dB), 32 (8 packs, ~93 dB in Smooth Gaussian-Tanh).
 #ifndef FLLF_BG_SLICES
     #if __RENDERER__ == 0x9000
         #define FLLF_BG_SLICES 16
@@ -86,15 +87,16 @@
 // Internal working buffer floating-point precision mode:
 //   0 = Full 32-bit float (RGBA32F / RG32F / R32F everywhere — default, maximum precision)
 //   1 = Safe Hybrid RGBA16F (FLLF Delta pyramids, Bilateral Grid atlases TexBG_S0..S5, and G/L
-//       pyramids in 16F; TexJzAzBz, TexB0 & Peak stay 32F — HDR10 Rec.2020 safe, -61.6% 4K VRAM)
+//       pyramids in 16F; TexJzAzBz, TexB0 & Peak stay 32F — ~0.04-0.06 PQ LSB at default detail,
+//       up to ~0.3-1.0 LSB under strong tone/base adjustments, HDR10 Rec.2020 safe, -61.6% 4K VRAM)
 //   2 = Full RGBA16F (lowest VRAM; safe for 8-bit SDR <=0.24 LSB, NOT recommended for HDR10 Rec.2020)
 #ifndef FLLF_BG_FP16_MODE
     #define FLLF_BG_FP16_MODE 0
 #endif
 
 // Compute Shader + LDS (groupshared) acceleration (0.0 quality loss vs Pixel Shader path):
-//   1 = Enabled on D3D11 / D3D12 / OpenGL 4.3+ / Vulkan (eliminates H1_R, 16x-26x fewer BG fetches)
-//   0 = Force Pixel Shader fallback (auto-selected on D3D9 / D3D10 / OpenGL < 4.3)
+//   1 = Enabled on ReShade 4.9+ with D3D11 / D3D12 / OpenGL 4.3+ / Vulkan
+//   0 = Force Pixel Shader fallback (auto-selected on D3D9 / D3D10 / OpenGL < 4.3 / ReShade < 4.9)
 #ifndef FLLF_BG_USE_COMPUTE
     #define FLLF_BG_USE_COMPUTE 1
 #endif
@@ -103,7 +105,7 @@
 // Internal Preprocessor Validation & Helpers (leading underscore hides them from ReShade UI)
 // -------------------------------------------------------------------------------------------------
 
-#if (((__RENDERER__ >= 0xb000) && (__RENDERER__ < 0x10000)) || (__RENDERER__ >= 0x14300)) && (FLLF_BG_USE_COMPUTE != 0)
+#if defined(__RESHADE__) && (__RESHADE__ >= 40900) && (((__RENDERER__ >= 0xb000) && (__RENDERER__ < 0x10000)) || (__RENDERER__ >= 0x14300)) && (FLLF_BG_USE_COMPUTE != 0)
     #define _BG2_COMPUTE 1
 #else
     #define _BG2_COMPUTE 0
@@ -115,21 +117,21 @@
     #define _BG2_FMT_BG    RGBA16F
     #define _BG2_FMT_SLICE RGBA16F
     #define _BG2_FMT_PYR1  R16F
-    #define _BG2_FMT_PYR2  RG16F
+    #define _BG2_FMT_GUIDE RGBA16F
 #elif (FLLF_BG_FP16_MODE == 1)
     #define _BG2_FMT_JAB   RGBA32F
     #define _BG2_FMT_B0    RG32F
     #define _BG2_FMT_BG    RGBA16F
     #define _BG2_FMT_SLICE RGBA16F
     #define _BG2_FMT_PYR1  R16F
-    #define _BG2_FMT_PYR2  RG16F
+    #define _BG2_FMT_GUIDE RGBA16F
 #else
     #define _BG2_FMT_JAB   RGBA32F
     #define _BG2_FMT_B0    RG32F
     #define _BG2_FMT_BG    RGBA32F
     #define _BG2_FMT_SLICE RGBA32F
     #define _BG2_FMT_PYR1  R32F
-    #define _BG2_FMT_PYR2  RG32F
+    #define _BG2_FMT_GUIDE RGBA32F
 #endif
 
 #if (__RENDERER__ == 0x9000) || (FLLF_BG_SLICES <= 16)
@@ -235,18 +237,34 @@ uniform float BG_GuidanceStrength <
     ui_label = "Bilateral-Guided FLLF Weight";
     ui_tooltip = "Blends the multi-scale FLLF guide pyramid between classic Gaussian (0.0) and the\n"
                  "edge-preserving Multi-Scale 3D Bilateral Grid pyramid (1.0).\n"
-                 "At 1.0, eliminates cross-edge guide bleeding and reduces residual step-edge halos by >300x.";
+                 "At 1.0, dramatically suppresses cross-edge guide bleeding and residual step-edge halos.";
     ui_type = "slider";
     ui_min = 0.00;
     ui_max = 1.00;
     ui_step = 0.01;
 > = 1.00;
 
+uniform int BG_CoarseGuideQuery <
+    ui_category = "3D Bilateral Grid";
+    ui_label = "Coarse Guide Range Query";
+    ui_tooltip = "Controls how coarse Bilateral Grid levels (L1-L7) choose their range lookup value:\n"
+                 "  Reduced B0 Current Level (Recommended): Burt-Adelson reduced B0 at the current\n"
+                 "    level — cuts coarse panning pop by ~5x under Highlight/Shadow/Beta adjustments\n"
+                 "    while keeping step-edge halos >20x below classic Gaussian FLLF.\n"
+                 "  Reduced B0 One Level Finer: Uses reduced B0 from level l-1 (tighter edges,\n"
+                 "    ~2-2.5x less panning pop than single-pixel sampling).\n"
+                 "  Single-Pixel B0 (Classic): Point-samples full-res B0 at 2^l*p (tightest static\n"
+                 "    edge locking, but can pop on coarse bands during slow pans with strong tone tweaks).";
+    ui_type = "combo";
+    ui_items = "Reduced B0 Current Level (Recommended)\0Reduced B0 One Level Finer (Tighter)\0Single-Pixel B0 (Classic)\0";
+> = 0;
+
 uniform float BG_SpatialSigma <
     ui_category = "3D Bilateral Grid";
     ui_label = "Bilateral Spatial Sigma (Grid Cells)";
     ui_tooltip = "Spatial Gaussian standard deviation inside the base 3D Bilateral Grid (1 cell = 4 px).\n"
-                 "Default 1.50 = 6 px at base scale, doubling per pyramid octave (12, 24, 48, 96, 192 px).";
+                 "Default 1.50 = 6.0 px at base scale S0, growing via pyramid reduction to ~7.2, 10.8,\n"
+                 "19.3, 37.4, and 74.1 px across S1-S5 (matching classic FLLF Gaussian scales).";
     ui_type = "slider";
     ui_min = 0.50;
     ui_max = 3.50;
@@ -258,7 +276,9 @@ uniform float BG_RangeSigma <
     ui_label = "Bilateral Range Sigma (Edge Stop)";
     ui_tooltip = "Perceptual Jz range standard deviation along the 32 Bilateral Grid bins (relative to\n"
                  "reference white Jz). Smaller values lock tighter to sharp edges; larger values\n"
-                 "smooth broader tonal transitions into the bilateral base.";
+                 "smooth broader tonal transitions into the bilateral base. Note: in HDR the 32 bins\n"
+                 "span the active peak, so very small values (<0.10) broaden toward the bin floor at\n"
+                 "extreme peaks (4000-10000 nits).";
     ui_type = "slider";
     ui_min = 0.04;
     ui_max = 1.00;
@@ -773,28 +793,28 @@ namespace FLLF_BG_JzAzBz
     _BG2_DECL_BG_TEX(BG_S5,   _BG2_AW5, _BG2_AH5)
 #endif
 
-    // Hybrid Guide Pyramid (.r = Gaussian G_l[JzWork], .g = Blended Bilateral Guide g_l).
+    // Hybrid Guide Pyramid (.r = Gaussian G_l[JzWork], .g = Blended Bilateral Guide g_l, .b = Reduced B0_l).
     // Reused in Phase 6 bottom-up collapse (.r = O_l) after Phase 5 completes!
-    texture2D TexG1 { Width = _BG2_W1; Height = _BG2_H1; Format = _BG2_FMT_PYR2; };
+    texture2D TexG1 { Width = _BG2_W1; Height = _BG2_H1; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG1 { Texture = TexG1; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
-    texture2D TexG2 { Width = _BG2_W2; Height = _BG2_H2; Format = _BG2_FMT_PYR2; };
+    texture2D TexG2 { Width = _BG2_W2; Height = _BG2_H2; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG2 { Texture = TexG2; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
-    texture2D TexG3 { Width = _BG2_W3; Height = _BG2_H3; Format = _BG2_FMT_PYR2; };
+    texture2D TexG3 { Width = _BG2_W3; Height = _BG2_H3; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG3 { Texture = TexG3; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 #if _BG2_LEVELS >= 6
-    texture2D TexG4 { Width = _BG2_W4; Height = _BG2_H4; Format = _BG2_FMT_PYR2; };
+    texture2D TexG4 { Width = _BG2_W4; Height = _BG2_H4; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG4 { Texture = TexG4; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 #endif
 #if _BG2_LEVELS >= 7
-    texture2D TexG5 { Width = _BG2_W5; Height = _BG2_H5; Format = _BG2_FMT_PYR2; };
+    texture2D TexG5 { Width = _BG2_W5; Height = _BG2_H5; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG5 { Texture = TexG5; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 #endif
 #if _BG2_LEVELS >= 8
-    texture2D TexG6 { Width = _BG2_W6; Height = _BG2_H6; Format = _BG2_FMT_PYR2; };
+    texture2D TexG6 { Width = _BG2_W6; Height = _BG2_H6; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG6 { Texture = TexG6; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 #endif
 #if _BG2_LEVELS >= 9
-    texture2D TexG7 { Width = _BG2_W7; Height = _BG2_H7; Format = _BG2_FMT_PYR2; };
+    texture2D TexG7 { Width = _BG2_W7; Height = _BG2_H7; Format = _BG2_FMT_GUIDE; };
     sampler2D SampG7 { Texture = TexG7; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 #endif
 
@@ -1918,6 +1938,50 @@ namespace FLLF_BG_JzAzBz
         return acc;
     }
 
+    // Exact 5x5 Burt-Adelson reduction returning .x = reduced .r (B0), .y = reduced .g (JzWork) from TexB0
+    float2 ReduceVec2_RG(sampler2D src, int2 dstPos, int2 srcSize)
+    {
+        int2 c = dstPos * 2;
+        int2 maxCoord = srcSize - 1;
+        float2 acc = float2(0.0f, 0.0f);
+        [unroll]
+        for (int dy = -2; dy <= 2; ++dy)
+        {
+            int sy = clamp(c.y + dy, 0, maxCoord.y);
+            float2 rowAcc = float2(0.0f, 0.0f);
+            [unroll]
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                int sx = clamp(c.x + dx, 0, maxCoord.x);
+                rowAcc += BURT_W5[dx + 2] * _BG2_FETCH(src, int2(sx, sy), srcSize).rg;
+            }
+            acc += BURT_W5[dy + 2] * rowAcc;
+        }
+        return acc;
+    }
+
+    // Exact 5x5 Burt-Adelson reduction returning .x = reduced .r (gStd), .y = reduced .b (B0_red) from TexG{l-1}
+    float2 ReduceVec2_RB(sampler2D src, int2 dstPos, int2 srcSize)
+    {
+        int2 c = dstPos * 2;
+        int2 maxCoord = srcSize - 1;
+        float2 acc = float2(0.0f, 0.0f);
+        [unroll]
+        for (int dy = -2; dy <= 2; ++dy)
+        {
+            int sy = clamp(c.y + dy, 0, maxCoord.y);
+            float2 rowAcc = float2(0.0f, 0.0f);
+            [unroll]
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                int sx = clamp(c.x + dx, 0, maxCoord.x);
+                rowAcc += BURT_W5[dx + 2] * _BG2_FETCH(src, int2(sx, sy), srcSize).rb;
+            }
+            acc += BURT_W5[dy + 2] * rowAcc;
+        }
+        return acc;
+    }
+
     float4 ReduceVec4_5x5(sampler2D src, int2 dstPos, int2 srcSize)
     {
         int2 c = dstPos * 2;
@@ -2244,7 +2308,7 @@ namespace FLLF_BG_JzAzBz
             float4 raw = _BG2_FETCH(SampBackBuffer, p, int2(_BG2_W0, _BG2_H0));
             float3 jab = BackBufferToJzAzBz(raw.rgb);
             tex2Dstore(StorJzAzBz, p, float4(jab, raw.a));
-            v = max(jab.r, 0.0f);
+            v = (jab.r > 0.0f && jab.r <= 1.0e6f) ? jab.r : 0.0f;
         }
 
         s_pk1[gi] = v;
@@ -2315,10 +2379,13 @@ namespace FLLF_BG_JzAzBz
             if (AutoDetectHDRPeak && GetActiveColorSpace() != 1)
             {
                 float rawPeak = s_pk1[0] * 1.005f;
+                if (!(rawPeak >= 0.0f && rawPeak <= 1.0e6f))
+                    rawPeak = 0.0f;
                 float floorJz = max(LuminanceNitsToJz(HDRPaperWhiteNits), 0.10f);
                 float target  = clamp(max(rawPeak, floorJz), floorJz, 1.0f - JZ_D0);
                 float prev    = _BG2_FETCH(SampPeakPrev, int2(0, 0), int2(1, 1)).r;
-                if (prev <= 1.0e-6f || prev > 1.0f)
+                // Negated in-range check also catches NaN (IEEE 754: !(false) == true) without isnan()
+                if (!(prev > 1.0e-6f && prev <= 1.0f))
                 {
                     res = target;
                 }
@@ -2763,10 +2830,13 @@ namespace FLLF_BG_JzAzBz
         if (AutoDetectHDRPeak && GetActiveColorSpace() != 1)
         {
             float rawPeak = _BG2_FETCH(SampPeak4, int2(0, 0), int2(1, 1)).r * 1.005f;
+            if (!(rawPeak >= 0.0f && rawPeak <= 1.0e6f))
+                rawPeak = 0.0f;
             float floorJz = max(LuminanceNitsToJz(HDRPaperWhiteNits), 0.10f);
             float target  = clamp(max(rawPeak, floorJz), floorJz, 1.0f - JZ_D0);
             float prev    = _BG2_FETCH(SampPeakPrev, int2(0, 0), int2(1, 1)).r;
-            if (prev <= 1.0e-6f || prev > 1.0f)
+            // Negated in-range check also catches NaN (IEEE 754: !(false) == true) without isnan()
+            if (!(prev > 1.0e-6f && prev <= 1.0f))
             {
                 res = target;
             }
@@ -3016,85 +3086,63 @@ namespace FLLF_BG_JzAzBz
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Phase 3: Hybrid Bilateral-Grid-Guided Reference Pyramid (G1..G{L-2}: .r = G_l, .g = Guide g_l)
+    // Phase 3: Hybrid Bilateral-Grid-Guided Reference Pyramid (G1..G{L-2}: .r=G_l, .g=g_l, .b=B0_red)
+    // Coarse range queries default to Burt-Adelson reduced B0 (zero extra passes) to prevent panning pop.
     // ---------------------------------------------------------------------------------------------
 
-    float2 PS_Guide_01(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Guide_01(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W1, _BG2_H1));
-        float gStd = ReduceScalar5x5_G(SampB0, p, int2(_BG2_W0, _BG2_H0));
-        int2 fullP = min(p * 2, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b1 = SliceBG_3D(SampBG_S0_B, float2(p) * 0.5f, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW0, _BG2_GH0), int2(_BG2_AW0, _BG2_AH0));
-        return float2(gStd, lerp(gStd, b1, BG_GuidanceStrength));
+        float2 b0g = ReduceVec2_RG(SampB0, p, int2(_BG2_W0, _BG2_H0));
+        float b0Red = b0g.x;
+        float gStd  = b0g.y;
+        float rangeQ = b0Red;
+        [branch]
+        if (BG_CoarseGuideQuery != 0)
+        {
+            int2 fullP = min(p * 2, int2(_BG2_W0 - 1, _BG2_H0 - 1));
+            rangeQ = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
+        }
+        float b1 = SliceBG_3D(SampBG_S0_B, float2(p) * 0.5f, rangeQ, GetActiveJzCeiling(), int2(_BG2_GW0, _BG2_GH0), int2(_BG2_AW0, _BG2_AH0));
+        return float4(gStd, lerp(gStd, b1, BG_GuidanceStrength), b0Red, 0.0f);
     }
 
-    float2 PS_Guide_12(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-    {
-        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W2, _BG2_H2));
-        float gStd = ReduceScalar5x5_R(SampG1, p, int2(_BG2_W1, _BG2_H1));
-        int2 fullP = min(p * 4, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b2 = SliceBG_ExactVertex(SampBG_S0_B, p, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW0, _BG2_GH0), int2(_BG2_AW0, _BG2_AH0));
-        return float2(gStd, lerp(gStd, b2, BG_GuidanceStrength));
+#define _BG2_DEF_COARSE_GUIDE(NAME, SAMP_PREV, SAMP_BG, WP, HP, WD, HD, GW, GH, AW, AH, FULL_STRIDE) \
+    float4 NAME(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target \
+    { \
+        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(WD, HD)); \
+        float2 gb = ReduceVec2_RB(SAMP_PREV, p, int2(WP, HP)); \
+        float gStd  = gb.x; \
+        float b0Red = gb.y; \
+        float rangeQ = b0Red; \
+        [branch] \
+        if (BG_CoarseGuideQuery == 1) \
+        { \
+            int2 prevP = min(p * 2, int2(WP - 1, HP - 1)); \
+            rangeQ = _BG2_FETCH(SAMP_PREV, prevP, int2(WP, HP)).b; \
+        } \
+        else if (BG_CoarseGuideQuery == 2) \
+        { \
+            int2 fullP = min(p * FULL_STRIDE, int2(_BG2_W0 - 1, _BG2_H0 - 1)); \
+            rangeQ = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r; \
+        } \
+        float bl = SliceBG_ExactVertex(SAMP_BG, p, rangeQ, GetActiveJzCeiling(), int2(GW, GH), int2(AW, AH)); \
+        return float4(gStd, lerp(gStd, bl, BG_GuidanceStrength), b0Red, 0.0f); \
     }
 
-    float2 PS_Guide_23(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-    {
-        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W3, _BG2_H3));
-        float gStd = ReduceScalar5x5_R(SampG2, p, int2(_BG2_W2, _BG2_H2));
-        int2 fullP = min(p * 8, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b3 = SliceBG_ExactVertex(SampBG_S1, p, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW1, _BG2_GH1), int2(_BG2_AW1, _BG2_AH1));
-        return float2(gStd, lerp(gStd, b3, BG_GuidanceStrength));
-    }
-
+    _BG2_DEF_COARSE_GUIDE(PS_Guide_12, SampG1, SampBG_S0_B, _BG2_W1, _BG2_H1, _BG2_W2, _BG2_H2, _BG2_GW0, _BG2_GH0, _BG2_AW0, _BG2_AH0, 4)
+    _BG2_DEF_COARSE_GUIDE(PS_Guide_23, SampG2, SampBG_S1,   _BG2_W2, _BG2_H2, _BG2_W3, _BG2_H3, _BG2_GW1, _BG2_GH1, _BG2_AW1, _BG2_AH1, 8)
 #if _BG2_LEVELS >= 6
-    float2 PS_Guide_34(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-    {
-        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W4, _BG2_H4));
-        float gStd = ReduceScalar5x5_R(SampG3, p, int2(_BG2_W3, _BG2_H3));
-        int2 fullP = min(p * 16, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b4 = SliceBG_ExactVertex(SampBG_S2, p, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW2, _BG2_GH2), int2(_BG2_AW2, _BG2_AH2));
-        return float2(gStd, lerp(gStd, b4, BG_GuidanceStrength));
-    }
+    _BG2_DEF_COARSE_GUIDE(PS_Guide_34, SampG3, SampBG_S2,   _BG2_W3, _BG2_H3, _BG2_W4, _BG2_H4, _BG2_GW2, _BG2_GH2, _BG2_AW2, _BG2_AH2, 16)
 #endif
-
 #if _BG2_LEVELS >= 7
-    float2 PS_Guide_45(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-    {
-        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W5, _BG2_H5));
-        float gStd = ReduceScalar5x5_R(SampG4, p, int2(_BG2_W4, _BG2_H4));
-        int2 fullP = min(p * 32, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b5 = SliceBG_ExactVertex(SampBG_S3, p, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW3, _BG2_GH3), int2(_BG2_AW3, _BG2_AH3));
-        return float2(gStd, lerp(gStd, b5, BG_GuidanceStrength));
-    }
+    _BG2_DEF_COARSE_GUIDE(PS_Guide_45, SampG4, SampBG_S3,   _BG2_W4, _BG2_H4, _BG2_W5, _BG2_H5, _BG2_GW3, _BG2_GH3, _BG2_AW3, _BG2_AH3, 32)
 #endif
-
 #if _BG2_LEVELS >= 8
-    float2 PS_Guide_56(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-    {
-        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W6, _BG2_H6));
-        float gStd = ReduceScalar5x5_R(SampG5, p, int2(_BG2_W5, _BG2_H5));
-        int2 fullP = min(p * 64, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b6 = SliceBG_ExactVertex(SampBG_S4, p, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW4, _BG2_GH4), int2(_BG2_AW4, _BG2_AH4));
-        return float2(gStd, lerp(gStd, b6, BG_GuidanceStrength));
-    }
+    _BG2_DEF_COARSE_GUIDE(PS_Guide_56, SampG5, SampBG_S4,   _BG2_W5, _BG2_H5, _BG2_W6, _BG2_H6, _BG2_GW4, _BG2_GH4, _BG2_AW4, _BG2_AH4, 64)
 #endif
-
 #if _BG2_LEVELS >= 9
-    float2 PS_Guide_67(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-    {
-        int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W7, _BG2_H7));
-        float gStd = ReduceScalar5x5_R(SampG6, p, int2(_BG2_W6, _BG2_H6));
-        int2 fullP = min(p * 128, int2(_BG2_W0 - 1, _BG2_H0 - 1));
-        float b0AtP = _BG2_FETCH(SampB0, fullP, int2(_BG2_W0, _BG2_H0)).r;
-        float b7 = SliceBG_ExactVertex(SampBG_S5, p, b0AtP, GetActiveJzCeiling(), int2(_BG2_GW5, _BG2_GH5), int2(_BG2_AW5, _BG2_AH5));
-        return float2(gStd, lerp(gStd, b7, BG_GuidanceStrength));
-    }
+    _BG2_DEF_COARSE_GUIDE(PS_Guide_67, SampG6, SampBG_S5,   _BG2_W6, _BG2_H6, _BG2_W7, _BG2_H7, _BG2_GW5, _BG2_GH5, _BG2_AW5, _BG2_AH5, 128)
 #endif
 
     // ---------------------------------------------------------------------------------------------
@@ -3449,16 +3497,16 @@ namespace FLLF_BG_JzAzBz
     // ---------------------------------------------------------------------------------------------
 
 #if _BG2_LEVELS >= 9
-    float2 PS_Collapse_76(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Collapse_76(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W6, _BG2_H6));
         float o = _BG2_FETCH(SampL6, p, int2(_BG2_W6, _BG2_H6)).r + ExpandScalar(SampL7, p, int2(_BG2_W7, _BG2_H7));
-        return float2(o, 0.0f);
+        return float4(o, 0.0f, 0.0f, 0.0f);
     }
 #endif
 
 #if _BG2_LEVELS >= 8
-    float2 PS_Collapse_65(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Collapse_65(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W5, _BG2_H5));
     #if _BG2_LEVELS == 8
@@ -3466,12 +3514,12 @@ namespace FLLF_BG_JzAzBz
     #else
         float o = _BG2_FETCH(SampL5, p, int2(_BG2_W5, _BG2_H5)).r + ExpandScalar(SampG6, p, int2(_BG2_W6, _BG2_H6));
     #endif
-        return float2(o, 0.0f);
+        return float4(o, 0.0f, 0.0f, 0.0f);
     }
 #endif
 
 #if _BG2_LEVELS >= 7
-    float2 PS_Collapse_54(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Collapse_54(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W4, _BG2_H4));
     #if _BG2_LEVELS == 7
@@ -3479,12 +3527,12 @@ namespace FLLF_BG_JzAzBz
     #else
         float o = _BG2_FETCH(SampL4, p, int2(_BG2_W4, _BG2_H4)).r + ExpandScalar(SampG5, p, int2(_BG2_W5, _BG2_H5));
     #endif
-        return float2(o, 0.0f);
+        return float4(o, 0.0f, 0.0f, 0.0f);
     }
 #endif
 
 #if _BG2_LEVELS >= 6
-    float2 PS_Collapse_43(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Collapse_43(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W3, _BG2_H3));
     #if _BG2_LEVELS == 6
@@ -3492,11 +3540,11 @@ namespace FLLF_BG_JzAzBz
     #else
         float o = _BG2_FETCH(SampL3, p, int2(_BG2_W3, _BG2_H3)).r + ExpandScalar(SampG4, p, int2(_BG2_W4, _BG2_H4));
     #endif
-        return float2(o, 0.0f);
+        return float4(o, 0.0f, 0.0f, 0.0f);
     }
 #endif
 
-    float2 PS_Collapse_32(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Collapse_32(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W2, _BG2_H2));
     #if _BG2_LEVELS == 5
@@ -3504,14 +3552,14 @@ namespace FLLF_BG_JzAzBz
     #else
         float o = _BG2_FETCH(SampL2, p, int2(_BG2_W2, _BG2_H2)).r + ExpandScalar(SampG3, p, int2(_BG2_W3, _BG2_H3));
     #endif
-        return float2(o, 0.0f);
+        return float4(o, 0.0f, 0.0f, 0.0f);
     }
 
-    float2 PS_Collapse_21(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+    float4 PS_Collapse_21(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         int2 p = _BG2_PIXEL_COORD(vpos, uv, int2(_BG2_W1, _BG2_H1));
         float o = _BG2_FETCH(SampL1, p, int2(_BG2_W1, _BG2_H1)).r + ExpandScalar(SampG2, p, int2(_BG2_W2, _BG2_H2));
-        return float2(o, 0.0f);
+        return float4(o, 0.0f, 0.0f, 0.0f);
     }
 
     // ---------------------------------------------------------------------------------------------
