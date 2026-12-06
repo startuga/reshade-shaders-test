@@ -499,13 +499,14 @@ uniform int GamutMappingMode <
     ui_category = "7. Gamut Mapping & SDR/HDR Output";
     ui_category_closed = true;
     ui_label = "Volumetric Gamut Mapping Mode";
-    ui_tooltip = "Adaptive Soft Roll-Off: 12-iteration constant-(J', h) C1 hyperbolic soft-knee that adapts\n"
-                 "  to each pixel's original gamut radius (0 LSB shift on unchanged primaries).\n"
+    ui_tooltip = "Soft Roll-Off: 12-iteration constant-(J', h) direct C1 hyperbolic soft-knee starting at\n"
+                 "  Gamut Soft-Knee Threshold (100% untouched below threshold, smooth roll-off above).\n"
                  "Hard Boundary: Exact constant-(J', h) projection onto target RGB gamut boundary.\n"
                  "Linear RGB Luminance-Preserving: Fast desaturation toward luminance Y.\n"
-                 "Unrestricted Wide Gamut: Preserves signed LMS beyond Rec.2020 on scRGB FP16.";
+                 "Unrestricted Wide Gamut: Preserves full physical wide gamut (Rec.709/P3/Rec.2020/ACES AP0,\n"
+                 "  signed violet LMS & unrestricted nits) on scRGB while preventing Y < 0 or imaginary pixels.";
     ui_type = "combo";
-    ui_items = "Adaptive Soft Roll-Off (0 LSB Pass-Through)\0Hard Boundary (Constant J', h)\0Linear RGB Luminance-Preserving\0Unrestricted Wide Gamut (scRGB Signed LMS)\0";
+    ui_items = "Soft Roll-Off (Direct Knee)\0Hard Boundary (Constant J', h)\0Linear RGB Luminance-Preserving\0Unrestricted Wide Gamut (scRGB Physical AP0)\0";
 > = 0;
 
 uniform int TargetGamutOverride <
@@ -522,9 +523,11 @@ uniform float GamutSoftKnee <
     ui_category = "7. Gamut Mapping & SDR/HDR Output";
     ui_category_closed = true;
     ui_label = "Gamut Soft-Knee Threshold";
-    ui_tooltip = "Minimum fraction of target gamut radius where smooth C1 chromatic roll-off begins.";
+    ui_tooltip = "Fraction of target gamut chroma radius where smooth C1 soft roll-off begins (Mode 0 only).\n"
+                 "Colors below this threshold stay 100% untouched; lower = earlier filmic compression,\n"
+                 "higher = tighter toward Hard Boundary (requires active grade or TargetGamutOverride).";
     ui_type = "slider";
-    ui_min = 0.50;
+    ui_min = 0.30;
     ui_max = 0.98;
     ui_step = 0.01;
 > = 0.85;
@@ -751,6 +754,13 @@ namespace PhysicalHDR_Grade
         +1.660585326e+00f, -3.152955608e-01f, -2.415093276e-01f,
         -6.599260632e-01f, +1.608391470e+00f, +1.729859471e-02f,
         +9.002569138e-03f, -3.566876390e-03f, +9.136433128e-01f
+    );
+
+    // Exact CIE XYZ -> D65 ACES AP0 (encloses 100% of Rec.709, P3, Rec.2020 & CIE spectral locus; D65 -> [1,1,1])
+    static const float3x3 M_XYZ_TO_AP0 = float3x3(
+        +1.052238598e+00f, +0.000000000e+00f, -9.770996357e-05f,
+        -4.914952197e-01f, +1.361106441e+00f, +9.736683557e-02f,
+        +0.000000000e+00f, +0.000000000e+00f, +9.182249512e-01f
     );
 
     // CIE CAT16 (CIE 248:2022) & Bradford Chromatic Adaptation Matrices
@@ -1912,7 +1922,7 @@ namespace PhysicalHDR_Grade
     }
 
     float3 GamutMapPerceptualToTargetRGB(
-        float3 lab, float3 labOrig, float3x3 matLMSToTarget, float maxNits,
+        float3 lab, float3x3 matLMSToTarget, float maxNits,
         float refNits, float fl, float aw, bool softRollOff)
     {
         float refOverFl = refNits / fl;
@@ -1932,7 +1942,7 @@ namespace PhysicalHDR_Grade
         {
             if (softRollOff)
             {
-                float knee = clamp(GamutSoftKnee, 0.50f, 0.98f);
+                float knee = clamp(GamutSoftKnee, 0.30f, 0.98f);
                 float invKnee = 1.0f / knee;
 
                 float3 rgbKnee;
@@ -1944,93 +1954,30 @@ namespace PhysicalHDR_Grade
                 }
                 else
                 {
-                    float AO = PerceptualLToAchromatic(labOrig.x, aw, true);
-                    float3 chromaOrig;
-                    if (PerceptualSpace == 1)
-                        chromaOrig = mul(M_JZ_IZAB_TO_LMSP, float3(0.0f, labOrig.y, labOrig.z));
-                    else
-                        chromaOrig = mul(M_AAB_TO_RA, float3(0.0f, labOrig.y, labOrig.z));
-
-                    float sEdgeOrig = invKnee;
-                    float3 rgbTmp;
-                    if (!EvalScaledChromaToTargetRGB(AO, chromaOrig, invKnee, matLMSToTarget, maxNits, refOverFl, false, rgbTmp))
-                    {
-                        if (!EvalScaledChromaToTargetRGB(AO, chromaOrig, 1.0f, matLMSToTarget, maxNits, refOverFl, false, rgbTmp))
-                        {
-                            sEdgeOrig = 1.0f;
-                        }
-                        else
-                        {
-                            float loO = 1.0f;
-                            float hiO = invKnee;
-                            [loop]
-                            for (int iterO = 0; iterO < 12; ++iterO)
-                            {
-                                float midO = 0.5f * (loO + hiO);
-                                if (EvalScaledChromaToTargetRGB(AO, chromaOrig, midO, matLMSToTarget, maxNits, refOverFl, false, rgbTmp))
-                                    loO = midO;
-                                else
-                                    hiO = midO;
-                            }
-                            sEdgeOrig = loO;
-                        }
-                    }
-
                     float3 rgb1;
                     bool ok1 = EvalScaledChromaToTargetRGB(AVal, chromaVec, 1.0f, matLMSToTarget, maxNits, refOverFl, true, rgb1);
-                    if (sEdgeOrig <= 1.0f + 1.0e-5f)
+                    float lo = ok1 ? 1.0f : 0.0f;
+                    float hi = ok1 ? invKnee : 1.0f;
+                    float3 rgbTmp;
+                    [loop]
+                    for (int iter = 0; iter < 12; ++iter)
                     {
-                        if (ok1)
-                        {
-                            finalRgb = clamp(rgb1, 0.0f, maxNits);
-                        }
+                        float mid = 0.5f * (lo + hi);
+                        if (EvalScaledChromaToTargetRGB(AVal, chromaVec, mid, matLMSToTarget, maxNits, refOverFl, false, rgbTmp))
+                            lo = mid;
                         else
-                        {
-                            float lo = 0.0f;
-                            float hi = 1.0f;
-                            [loop]
-                            for (int iter = 0; iter < 12; ++iter)
-                            {
-                                float mid = 0.5f * (lo + hi);
-                                if (EvalScaledChromaToTargetRGB(AVal, chromaVec, mid, matLMSToTarget, maxNits, refOverFl, false, rgbTmp))
-                                    lo = mid;
-                                else
-                                    hi = mid;
-                            }
-                            float3 rgbMapped;
-                            EvalScaledChromaToTargetRGB(AVal, chromaVec, lo, matLMSToTarget, maxNits, refOverFl, false, rgbMapped);
-                            finalRgb = clamp(rgbMapped, 0.0f, maxNits);
-                        }
+                            hi = mid;
                     }
-                    else if (ok1 && EvalScaledChromaToTargetRGB(AVal, chromaVec, sEdgeOrig, matLMSToTarget, maxNits, refOverFl, true, rgbTmp))
-                    {
-                        finalRgb = clamp(rgb1, 0.0f, maxNits);
-                    }
-                    else
-                    {
-                        float effKnee = clamp(1.0f / sEdgeOrig, knee, 1.0f);
-                        float lo = ok1 ? 1.0f : 0.0f;
-                        float hi = ok1 ? sEdgeOrig : 1.0f;
-                        [loop]
-                        for (int iter = 0; iter < 12; ++iter)
-                        {
-                            float mid = 0.5f * (lo + hi);
-                            if (EvalScaledChromaToTargetRGB(AVal, chromaVec, mid, matLMSToTarget, maxNits, refOverFl, false, rgbTmp))
-                                lo = mid;
-                            else
-                                hi = mid;
-                        }
-                        float sEdge = lo;
-                        float rho = 1.0f / max(sEdge, 1.0e-6f);
-                        float excess = max(rho - effKnee, 0.0f);
-                        float margin = max(1.0f - effKnee, 1.0e-6f);
-                        float rhoOut = effKnee + margin * (excess / (margin + excess));
-                        float sFinal = min(rhoOut * sEdge, 1.0f);
+                    float sEdge = lo;
+                    float rho = 1.0f / max(sEdge, 1.0e-6f);
+                    float excess = max(rho - knee, 0.0f);
+                    float margin = max(1.0f - knee, 1.0e-6f);
+                    float rhoOut = knee + margin * (excess / (margin + excess));
+                    float sFinal = min(rhoOut * sEdge, 1.0f);
 
-                        float3 rgbMapped;
-                        EvalScaledChromaToTargetRGB(AVal, chromaVec, sFinal, matLMSToTarget, maxNits, refOverFl, false, rgbMapped);
-                        finalRgb = clamp(rgbMapped, 0.0f, maxNits);
-                    }
+                    float3 rgbMapped;
+                    EvalScaledChromaToTargetRGB(AVal, chromaVec, sFinal, matLMSToTarget, maxNits, refOverFl, false, rgbMapped);
+                    finalRgb = clamp(rgbMapped, 0.0f, maxNits);
                 }
             }
             else
@@ -2090,6 +2037,109 @@ namespace PhysicalHDR_Grade
                 rgb = lerp(float3(Y, Y, Y), rgb, saturate(t));
             }
             res = clamp(rgb, 0.0f, maxVal);
+        }
+        return res;
+    }
+
+    // Preserves 100% of physically valid Rec.709 / P3 / Rec.2020 / ACES AP0 colors (unrestricted nits)
+    // untouched while preventing negative luminance (Y < 0) or imaginary out-of-AP0 pixels on scRGB.
+    float3 GuardPhysicalAP0XYZ(float3 xyzNits)
+    {
+        float Y = xyzNits.y;
+        float3 res = float3(0.0f, 0.0f, 0.0f);
+        if (Y > 0.0f)
+        {
+            float3 ap0 = mul(M_XYZ_TO_AP0, xyzNits);
+            float minC = min(ap0.r, min(ap0.g, ap0.b));
+            if (minC < 0.0f)
+            {
+                float t = saturate((Y / max(Y - minC, 1.0e-20f)) * 0.999f);
+                res = lerp(D65_XYZ * Y, xyzNits, t);
+            }
+            else
+            {
+                res = xyzNits;
+            }
+        }
+        return res;
+    }
+
+    bool EvalScaledChromaToPhysicalAP0XYZ(
+        float AVal, float3 chromaVec, float s, float refOverFl, float margin, out float3 outXyz)
+    {
+        outXyz = float3(0.0f, 0.0f, 0.0f);
+        bool ok = false;
+        [branch]
+        if (PerceptualSpace == 1)
+        {
+            float3 lmsp = AVal + s * chromaVec;
+            if (max(abs(lmsp.x), max(abs(lmsp.y), abs(lmsp.z))) <= 1.0f)
+            {
+                float3 lms = SignedJzPQInverse3(lmsp);
+                outXyz = mul(M_JZ_LMS_TO_XYZ, lms);
+                float3 rgb709 = mul(M_XYZ_TO_REC709, outXyz);
+                float maxAbs = max(abs(rgb709.r), max(abs(rgb709.g), abs(rgb709.b)));
+                if (outXyz.y >= margin * max(maxAbs, 1.0e-6f))
+                {
+                    float3 ap0 = mul(M_XYZ_TO_AP0, outXyz);
+                    ok = (min(ap0.r, min(ap0.g, ap0.b)) >= margin * max(outXyz.y, 1.0e-6f));
+                }
+            }
+        }
+        else
+        {
+            float3 ra = AVal + s * chromaVec;
+            if (max(abs(ra.x), max(abs(ra.y), abs(ra.z))) <= 0.9995f)
+            {
+                float3 lms = CamNLInverse3(ra, refOverFl, false);
+                outXyz = mul(M_CAT16N_TO_XYZ, lms);
+                float3 rgb709 = mul(M_XYZ_TO_REC709, outXyz);
+                float maxAbs = max(abs(rgb709.r), max(abs(rgb709.g), abs(rgb709.b)));
+                if (outXyz.y >= margin * max(maxAbs, 1.0e-6f))
+                {
+                    float3 ap0 = mul(M_XYZ_TO_AP0, outXyz);
+                    ok = (min(ap0.r, min(ap0.g, ap0.b)) >= margin * max(outXyz.y, 1.0e-6f));
+                }
+            }
+        }
+        return ok;
+    }
+
+    float3 MapPerceptualToPhysicalAP0XYZ(float3 lab, float refNits, float fl, float aw)
+    {
+        float3 res = float3(0.0f, 0.0f, 0.0f);
+        if (lab.x > 0.0f)
+        {
+            float refOverFl = refNits / fl;
+            float AVal = PerceptualLToAchromatic(lab.x, aw, true);
+            float3 chromaVec;
+            if (PerceptualSpace == 1)
+                chromaVec = mul(M_JZ_IZAB_TO_LMSP, float3(0.0f, lab.y, lab.z));
+            else
+                chromaVec = mul(M_AAB_TO_RA, float3(0.0f, lab.y, lab.z));
+
+            float3 xyz1;
+            if (EvalScaledChromaToPhysicalAP0XYZ(AVal, chromaVec, 1.0f, refOverFl, 0.0f, xyz1))
+            {
+                res = xyz1;
+            }
+            else
+            {
+                float lo = 0.0f;
+                float hi = 1.0f;
+                float3 xyzTmp;
+                [loop]
+                for (int iter = 0; iter < 12; ++iter)
+                {
+                    float mid = 0.5f * (lo + hi);
+                    if (EvalScaledChromaToPhysicalAP0XYZ(AVal, chromaVec, mid, refOverFl, 1.0e-3f, xyzTmp))
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                EvalScaledChromaToPhysicalAP0XYZ(AVal, chromaVec, lo, refOverFl, 0.0f, res);
+                res = GuardPhysicalAP0XYZ(res);
+            }
         }
         return res;
     }
@@ -2303,7 +2353,7 @@ namespace PhysicalHDR_Grade
                 matLMSToXYZ = M_CAT16N_TO_XYZ;
             float3x3 matLMSToTarget = mul(matXYZToTarget, matLMSToXYZ);
             float3 targetRgb = GamutMapPerceptualToTargetRGB(
-                labFinal, labOrig, matLMSToTarget, maxNits, refNits, fl, aw, GamutMappingMode == 0);
+                labFinal, matLMSToTarget, maxNits, refNits, fl, aw, GamutMappingMode == 0);
             xyzFinal = mul(matTargetToXYZ, targetRgb);
         }
         else if (GamutMappingMode == 2)
@@ -2314,10 +2364,13 @@ namespace PhysicalHDR_Grade
         }
         else
         {
-            bool clampCone = (cs != 2);
-            xyzFinal = PerceptualToXYZNits(labFinal, refNits, fl, aw, clampCone);
-            if (clampCone)
+            if (cs == 2)
             {
+                xyzFinal = MapPerceptualToPhysicalAP0XYZ(labFinal, refNits, fl, aw);
+            }
+            else
+            {
+                xyzFinal = PerceptualToXYZNits(labFinal, refNits, fl, aw, true);
                 float3 targetRgb = clamp(mul(matXYZToTarget, xyzFinal), 0.0f, maxNits);
                 xyzFinal = mul(matTargetToXYZ, targetRgb);
             }

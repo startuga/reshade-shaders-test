@@ -344,30 +344,29 @@ uniform int GamutMappingMode <
     ui_category = "JzAzBz Color & Precision";
     ui_label = "Gamut Mapping Mode";
     ui_tooltip = "Controls how out-of-gamut colors are mapped back into the target RGB gamut:\n"
-                 "  JzAzBz Adaptive Soft Roll-Off: Adapts the C1 hyperbolic soft-knee to max(knee, rho_orig)\n"
-                 "    at exact constant (Jz, hue h_z), so already-in-gamut saturated colors (including pure\n"
-                 "    primaries) pass through unchanged, while newly pushed excursions roll off smoothly\n"
-                 "    into Rec.709 (SDR) or Rec.2020 (HDR10/HLG/scRGB). Note: in scRGB, inputs already\n"
-                 "    outside Rec.2020 project directly to the Rec.2020 boundary (same as Hard Boundary);\n"
-                 "    select Unrestricted Wide Gamut to preserve colors beyond Rec.2020.\n"
+                 "  JzAzBz Soft Roll-Off: Direct C1 hyperbolic soft-knee compression starting at\n"
+                 "    Gamut Soft-Knee Threshold along exact constant (Jz, hue h_z) with 12-iteration bisection.\n"
+                 "    Colors below the threshold stay 100% untouched; higher chroma rolls off smoothly into\n"
+                 "    Rec.709 (SDR) or Rec.2020 (HDR10/HLG/scRGB).\n"
                  "  JzAzBz Hard Boundary: Exact constant-(Jz, h_z) projection onto gamut boundary;\n"
                  "    100% untouched inside gamut.\n"
                  "  Linear RGB Luminance-Preserving: Fast desaturation toward luminance Y in linear\n"
                  "    Rec.709 (SDR) or Rec.2020 (HDR10/HLG/scRGB).\n"
-                 "  Unrestricted Wide Gamut: Disables Rec.2020 boundary on scRGB to allow wide gamut\n"
-                 "    beyond Rec.2020 (including signed negative LMS); container-clamps SDR/HDR10.";
+                 "  Unrestricted Wide Gamut: Disables Rec.2020 boundary & peak cap on scRGB to preserve full\n"
+                 "    physical wide gamut (Rec.709/P3/Rec.2020/ACES AP0, signed violet LMS) while preventing\n"
+                 "    invalid negative luminance (Y < 0) or imaginary out-of-AP0 pixels; clamps SDR/HDR10.";
     ui_type = "combo";
-    ui_items = "JzAzBz Adaptive Soft Roll-Off (Rec.709 / Rec.2020)\0JzAzBz Hard Boundary (Rec.709 / Rec.2020)\0Linear RGB Luminance-Preserving (Rec.709 / Rec.2020)\0Unrestricted Wide Gamut (Beyond Rec.2020 / Signed LMS)\0";
+    ui_items = "JzAzBz Soft Roll-Off (Rec.709 / Rec.2020)\0JzAzBz Hard Boundary (Rec.709 / Rec.2020)\0Linear RGB Luminance-Preserving (Rec.709 / Rec.2020)\0Unrestricted Wide Gamut (Beyond Rec.2020 / Physical AP0)\0";
 > = 0;
 
 uniform float GamutSoftKnee <
     ui_category = "JzAzBz Color & Precision";
     ui_label = "Gamut Soft-Knee Threshold";
-    ui_tooltip = "Minimum fraction of target gamut chroma radius where C1 soft roll-off begins.\n"
-                 "Automatically raised to each pixel's original gamut radius so unchanged saturated\n"
-                 "in-gamut colors pass through untouched with 0 LSB shift.";
+    ui_tooltip = "Fraction of target gamut chroma radius where smooth C1 soft roll-off begins (Mode 0 only).\n"
+                 "Colors below this threshold stay 100% untouched; lower = earlier filmic compression,\n"
+                 "higher = tighter toward Hard Boundary.";
     ui_type = "slider";
-    ui_min = 0.50;
+    ui_min = 0.30;
     ui_max = 0.98;
     ui_step = 0.01;
 > = 0.85;
@@ -573,6 +572,13 @@ namespace FLLF_JzAzBz
         +6.274038959e-01f, +3.292830384e-01f, +4.331306569e-02f,
         +6.909728936e-02f, +9.195403951e-01f, +1.136231557e-02f,
         +1.639143888e-02f, +8.801330788e-02f, +8.955952532e-01f
+    );
+
+    // Exact linear Rec.709 -> D65 ACES AP0 (encloses 100% of Rec.709, P3, Rec.2020 & CIE spectral locus)
+    static const float3x3 M_REC709_TO_AP0 = float3x3(
+        +4.339316275e-01f, +3.762523973e-01f, +1.898159752e-01f,
+        +8.861839398e-02f, +8.092753179e-01f, +1.021062883e-01f,
+        +1.775004008e-02f, +1.094476209e-01f, +8.728023390e-01f
     );
 
     // Exact CIE D65 luminance coefficients (Y row of M_RGB_to_XYZ)
@@ -1185,7 +1191,7 @@ namespace FLLF_JzAzBz
     //                                 while filter-induced excursions roll off smoothly.
     //   softRollOff = false (Mode 1): Exact projection onto target gamut boundary;
     //                                 all in-gamut colors pass through untouched with zero bisection.
-    float3 GamutMapJzAzBzToTargetRGB(float3 jab, float3 jabOrig, float3x3 matLMStoRGB, float maxNits, bool softRollOff)
+    float3 GamutMapJzAzBzToTargetRGB(float3 jab, float3x3 matLMStoRGB, float maxNits, bool softRollOff)
     {
         float Jz = clamp(jab.x, 0.0f, 1.0f - JZ_D0);
         float Jzd = Jz + JZ_D0;
@@ -1201,7 +1207,7 @@ namespace FLLF_JzAzBz
         {
             if (softRollOff)
             {
-                float knee = clamp(GamutSoftKnee, 0.50f, 0.98f);
+                float knee = clamp(GamutSoftKnee, 0.30f, 0.98f);
                 float invKnee = 1.0f / knee;
 
                 float3 rgbKnee;
@@ -1214,98 +1220,33 @@ namespace FLLF_JzAzBz
                 }
                 else
                 {
-                    // Adapt effective knee to the original pixel's gamut radius so unchanged in-gamut
-                    // saturated colors map identically to themselves (zero shift at FilterBlend > 0)
-                    float JzO = clamp(jabOrig.x, 0.0f, 1.0f - JZ_D0);
-                    float JzdO = JzO + JZ_D0;
-                    float IzO = clamp(JzdO / max(JZ_ONE_P_D - JZ_D * JzdO, 1.0e-20f), JZ_LMSP_ZERO, 1.0f);
-                    float3 chromaOrig = mul(M_IZAZBZ_TO_LMSP, float3(0.0f, jabOrig.y, jabOrig.z));
-
-                    float sEdgeOrig = invKnee;
-                    float3 rgbTmp;
-                    if (!EvalScaledChromaToRGB(IzO, chromaOrig, invKnee, matLMStoRGB, maxNits, false, rgbTmp))
-                    {
-                        if (!EvalScaledChromaToRGB(IzO, chromaOrig, 1.0f, matLMStoRGB, maxNits, false, rgbTmp))
-                        {
-                            sEdgeOrig = 1.0f;
-                        }
-                        else
-                        {
-                            float loO = 1.0f;
-                            float hiO = invKnee;
-                            [loop]
-                            for (int iterO = 0; iterO < 12; ++iterO)
-                            {
-                                float midO = 0.5f * (loO + hiO);
-                                if (EvalScaledChromaToRGB(IzO, chromaOrig, midO, matLMStoRGB, maxNits, false, rgbTmp))
-                                    loO = midO;
-                                else
-                                    hiO = midO;
-                            }
-                            sEdgeOrig = loO;
-                        }
-                    }
-
                     float3 rgb1;
                     bool ok1 = EvalScaledChromaToRGB(Iz, chromaVec, 1.0f, matLMStoRGB, maxNits, true, rgb1);
-                    if (sEdgeOrig <= 1.0f + 1.0e-5f)
+                    float lo = ok1 ? 1.0f : 0.0f;
+                    float hi = ok1 ? invKnee : 1.0f;
+                    float3 rgbTmp;
+
+                    [loop]
+                    for (int iter = 0; iter < 12; ++iter)
                     {
-                        // Original pixel was already on/outside gamut boundary -> preserve in-gamut or project cleanly
-                        if (ok1)
-                        {
-                            finalRgb = clamp(rgb1, 0.0f, maxNits);
-                        }
+                        float mid = 0.5f * (lo + hi);
+                        if (EvalScaledChromaToRGB(Iz, chromaVec, mid, matLMStoRGB, maxNits, false, rgbTmp))
+                            lo = mid;
                         else
-                        {
-                            float lo = 0.0f;
-                            float hi = 1.0f;
-                            [loop]
-                            for (int iter = 0; iter < 12; ++iter)
-                            {
-                                float mid = 0.5f * (lo + hi);
-                                if (EvalScaledChromaToRGB(Iz, chromaVec, mid, matLMStoRGB, maxNits, false, rgbTmp))
-                                    lo = mid;
-                                else
-                                    hi = mid;
-                            }
-                            float3 rgbMapped;
-                            EvalScaledChromaToRGB(Iz, chromaVec, lo, matLMStoRGB, maxNits, false, rgbMapped);
-                            finalRgb = clamp(rgbMapped, 0.0f, maxNits);
-                        }
+                            hi = mid;
                     }
-                    else if (ok1 && EvalScaledChromaToRGB(Iz, chromaVec, sEdgeOrig, matLMStoRGB, maxNits, true, rgbTmp))
-                    {
-                        // Candidate radius <= max(knee, rho_orig): exact untouched pass-through!
-                        finalRgb = clamp(rgb1, 0.0f, maxNits);
-                    }
-                    else
-                    {
-                        float effKnee = clamp(1.0f / sEdgeOrig, knee, 1.0f);
-                        float lo = ok1 ? 1.0f : 0.0f;
-                        float hi = ok1 ? sEdgeOrig : 1.0f;
 
-                        [loop]
-                        for (int iter = 0; iter < 12; ++iter)
-                        {
-                            float mid = 0.5f * (lo + hi);
-                            if (EvalScaledChromaToRGB(Iz, chromaVec, mid, matLMStoRGB, maxNits, false, rgbTmp))
-                                lo = mid;
-                            else
-                                hi = mid;
-                        }
+                    // C1 hyperbolic shoulder from knee -> 1.0 at exact constant (Jz, hue h_z)
+                    float sEdge = lo;
+                    float rho = 1.0f / max(sEdge, 1.0e-6f);
+                    float excess = max(rho - knee, 0.0f);
+                    float margin = max(1.0f - knee, 1.0e-6f);
+                    float rhoOut = knee + margin * (excess / (margin + excess));
+                    float sFinal = min(rhoOut * sEdge, 1.0f);
 
-                        // C1 hyperbolic shoulder from effKnee -> 1.0
-                        float sEdge = lo;
-                        float rho = 1.0f / max(sEdge, 1.0e-6f);
-                        float excess = max(rho - effKnee, 0.0f);
-                        float margin = max(1.0f - effKnee, 1.0e-6f);
-                        float rhoOut = effKnee + margin * (excess / (margin + excess));
-                        float sFinal = min(rhoOut * sEdge, 1.0f);
-
-                        float3 rgbMapped;
-                        EvalScaledChromaToRGB(Iz, chromaVec, sFinal, matLMStoRGB, maxNits, false, rgbMapped);
-                        finalRgb = clamp(rgbMapped, 0.0f, maxNits);
-                    }
+                    float3 rgbMapped;
+                    EvalScaledChromaToRGB(Iz, chromaVec, sFinal, matLMStoRGB, maxNits, false, rgbMapped);
+                    finalRgb = clamp(rgbMapped, 0.0f, maxNits);
                 }
             }
             else
@@ -1369,6 +1310,85 @@ namespace FLLF_JzAzBz
                 rgb = lerp(float3(Y, Y, Y), rgb, saturate(t));
             }
             res = clamp(rgb, 0.0f, maxVal);
+        }
+        return res;
+    }
+
+    // Preserves 100% of physically valid Rec.709 / P3 / Rec.2020 / ACES AP0 colors (unrestricted nits)
+    // untouched while preventing negative luminance (Y < 0) or imaginary out-of-AP0 pixels on scRGB.
+    float3 GuardPhysicalAP0LinearRec709(float3 rgb709)
+    {
+        float Y = dot(rgb709, LUMA_REC709);
+        float3 res = float3(0.0f, 0.0f, 0.0f);
+        if (Y > 0.0f)
+        {
+            float3 ap0 = mul(M_REC709_TO_AP0, rgb709);
+            float minC = min(ap0.r, min(ap0.g, ap0.b));
+            if (minC < 0.0f)
+            {
+                float t = saturate((Y / max(Y - minC, 1.0e-20f)) * 0.999f);
+                res = lerp(float3(Y, Y, Y), rgb709, t);
+            }
+            else
+            {
+                res = rgb709;
+            }
+        }
+        return res;
+    }
+
+    bool EvalScaledChromaToPhysicalAP0Rec709(
+        float IzVal, float3 chromaVec, float s, float margin, out float3 outRgb709)
+    {
+        float3 lmsp = IzVal + s * chromaVec;
+        outRgb709 = float3(0.0f, 0.0f, 0.0f);
+        bool ok = false;
+        if (max(abs(lmsp.x), max(abs(lmsp.y), abs(lmsp.z))) <= 1.0f)
+        {
+            float3 lms = SignedJzPQInverse3(lmsp);
+            outRgb709 = mul(M_LMS_TO_REC709, lms);
+            float Y = dot(outRgb709, LUMA_REC709);
+            float maxAbs = max(abs(outRgb709.r), max(abs(outRgb709.g), abs(outRgb709.b)));
+            if (Y >= margin * max(maxAbs, 1.0e-6f))
+            {
+                float3 ap0 = mul(M_REC709_TO_AP0, outRgb709);
+                ok = (min(ap0.r, min(ap0.g, ap0.b)) >= margin * max(Y, 1.0e-6f));
+            }
+        }
+        return ok;
+    }
+
+    float3 MapJzAzBzToPhysicalAP0Rec709(float3 jab)
+    {
+        float3 res = float3(0.0f, 0.0f, 0.0f);
+        if (jab.x > 0.0f)
+        {
+            float Jzd = clamp(jab.x, 0.0f, 1.0f - JZ_D0) + JZ_D0;
+            float IzVal = clamp(Jzd / max(JZ_ONE_P_D - JZ_D * Jzd, 1.0e-20f), JZ_LMSP_ZERO, 1.0f);
+            float3 chromaVec = mul(M_IZAZBZ_TO_LMSP, float3(0.0f, jab.y, jab.z));
+
+            float3 rgb1;
+            if (EvalScaledChromaToPhysicalAP0Rec709(IzVal, chromaVec, 1.0f, 0.0f, rgb1))
+            {
+                res = rgb1;
+            }
+            else
+            {
+                float lo = 0.0f;
+                float hi = 1.0f;
+                float3 rgbTmp;
+                [loop]
+                for (int iter = 0; iter < 12; ++iter)
+                {
+                    float mid = 0.5f * (lo + hi);
+                    if (EvalScaledChromaToPhysicalAP0Rec709(IzVal, chromaVec, mid, 1.0e-3f, rgbTmp))
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                EvalScaledChromaToPhysicalAP0Rec709(IzVal, chromaVec, lo, 0.0f, res);
+                res = GuardPhysicalAP0LinearRec709(res);
+            }
         }
         return res;
     }
@@ -1459,8 +1479,11 @@ namespace FLLF_JzAzBz
 
             if (GamutMappingMode == 3)
             {
-                // Unrestricted Wide Gamut: preserve scRGB beyond Rec.2020; container-clamp SDR/HDR10
-                targetLinNits = scaledNits;
+                // Unrestricted Wide Gamut: preserve physical wide gamut (AP0) on scRGB; container-clamp SDR/HDR10
+                if (cs == 2)
+                    targetLinNits = GuardPhysicalAP0LinearRec709(scaledNits);
+                else
+                    targetLinNits = scaledNits;
                 outputIsRec2020 = (cs == 3 || cs == 4);
             }
             else
@@ -1514,11 +1537,10 @@ namespace FLLF_JzAzBz
             }
             else
             {
-                // Mode 3: Unrestricted Wide Gamut (beyond Rec.2020 & signed negative LMS on scRGB)
+                // Mode 3: Unrestricted Wide Gamut (beyond Rec.2020 up to physical ACES AP0 on scRGB)
                 if (cs == 2)
                 {
-                    float3 lmsNits = JzAzBzToLMSNits(jabForMap, false);
-                    targetLinNits = mul(M_LMS_TO_REC709, lmsNits);
+                    targetLinNits = MapJzAzBzToPhysicalAP0Rec709(jabForMap);
                     outputIsRec2020 = false;
                 }
                 else
@@ -1532,7 +1554,7 @@ namespace FLLF_JzAzBz
         // Single call site to constant-(Jz, hue h_z) JzAzBz gamut mapper
         if (needJzGamutMap)
         {
-            targetLinNits = GamutMapJzAzBzToTargetRGB(jabForMap, jabOrig, matLMStoTarget, maxNits, GamutMappingMode == 0);
+            targetLinNits = GamutMapJzAzBzToTargetRGB(jabForMap, matLMStoTarget, maxNits, GamutMappingMode == 0);
             outputIsRec2020 = useRec2020Target;
         }
 
@@ -3039,8 +3061,7 @@ namespace FLLF_JzAzBz
         // Complete collapse: Delta_Jz = L0_out + Expand(O1)
         float expandO1 = ExpandScalar(SampG1, p, int2(_FLLF_W1, _FLLF_H1));
         float deltaJz = (L0_out + expandO1) * FilterBlend;
-        float minJz = (GamutMappingMode == 3 && GetActiveColorSpace() == 2) ? -0.28f : 0.0f;
-        float JzNew = max(JzOrig + deltaJz, minJz);
+        float JzNew = max(JzOrig + deltaJz, 0.0f);
 
         // Diagnostic visualization modes (pure D65 grayscale mapped to reference white nits)
         if (DiagnosticView == 1)
