@@ -2379,7 +2379,7 @@ namespace PhysicalHDR_Grade
         float3 rgbOut = XYZNitsToBackBuffer(xyzFinal, cs);
 
     #if defined(BUFFER_COLOR_BIT_DEPTH) && ((BUFFER_COLOR_BIT_DEPTH == 8) || (BUFFER_COLOR_BIT_DEPTH == 10))
-        if (EnableOutputDithering && (cs != 2))
+        if (EnableOutputDithering && (cs != 2) && max(rgbOut.r, max(rgbOut.g, rgbOut.b)) > 0.0f)
         {
         #if BUFFER_COLOR_BIT_DEPTH == 10
             const float lsb = 1.0f / 1023.0f;

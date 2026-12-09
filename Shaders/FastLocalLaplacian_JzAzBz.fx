@@ -228,9 +228,9 @@ uniform float EdgeToneScale <
 uniform float HighlightCompression <
     ui_category = "Local Laplacian Filter";
     ui_label = "Highlight Recovery / Compression";
-    ui_tooltip = "Asymmetric large-scale remapping for bright regions above local surround.\n"
-                 "Positive values compress bright highlights locally without dark halos (1.0 = 0.5x, 2.0 = 0.25x slope);\n"
-                 "negative values expand highlight punch.";
+    ui_tooltip = "Tone-gated asymmetric large-scale remapping for bright highlights & HDR speculars.\n"
+                 "Positive = recovers bright highlights locally without dark halos or shadow shift;\n"
+                 "Negative = expands highlight punch.";
     ui_type = "slider";
     ui_min = -1.00;
     ui_max = 2.00;
@@ -240,14 +240,42 @@ uniform float HighlightCompression <
 uniform float ShadowLift <
     ui_category = "Local Laplacian Filter";
     ui_label = "Shadow Lift / Deepening";
-    ui_tooltip = "Asymmetric large-scale remapping for dark regions below local surround.\n"
-                 "Positive values lift deep shadows locally without bright halos (1.0 = 0.5x, 2.0 = 0.25x slope);\n"
-                 "negative values deepen shadows.";
+    ui_tooltip = "Tone-gated asymmetric large-scale remapping for dark shadow regions.\n"
+                 "Positive = lifts shadows locally without bright halos or highlight blowout;\n"
+                 "Negative = deepens shadows.";
     ui_type = "slider";
     ui_min = -1.00;
     ui_max = 2.00;
     ui_step = 0.01;
 > = 0.00;
+
+uniform float NearBlackProtectionKnee <
+    ui_category = "Local Laplacian Filter";
+    ui_label = "Near-Black Soft Floor (Knee)";
+    ui_tooltip = "Smooth C1 asymptotic black-floor damper for negative local-contrast deltas (relative to ref white Jz):\n"
+                 "  0.00 = Off (hard clamp at 0.0 nits)\n"
+                 "  0.15 = Default (~3.1 nits HDR / ~1.9 nits SDR): midtones stay 100% untouched while\n"
+                 "         dark edges roll off smoothly toward zero instead of clipping to 0.000000 nits\n"
+                 "  0.30 = Wider shadow protection cushion. Pure 0.0 game black stays 0.0.";
+    ui_type = "slider";
+    ui_min = 0.00;
+    ui_max = 0.35;
+    ui_step = 0.01;
+> = 0.15;
+
+uniform float NearBlackRollOffStrength <
+    ui_category = "Local Laplacian Filter";
+    ui_label = "Near-Black Roll-Off Strength";
+    ui_tooltip = "Shapes the C1 asymptotic floor curve below the Near-Black Knee (s = 2^-strength):\n"
+                 "  +1.00 = Strongest protection (holds deep shadow texture even under heavy detail boost)\n"
+                 "  +0.50 = Default (balanced zero-crush near-black cushion with crisp dark contrast)\n"
+                 "   0.00 = Pure rational hyperbolic (K / (1 + ex/K))\n"
+                 "  -1.00 = Deeper/crisper falloff approaching exponential.";
+    ui_type = "slider";
+    ui_min = -1.00;
+    ui_max = 1.00;
+    ui_step = 0.05;
+> = 0.50;
 
 uniform int RemappingCurveMode <
     ui_category = "Local Laplacian Filter";
@@ -1613,12 +1641,16 @@ namespace FLLF_JzAzBz
     float EvalDeltaRemap(float i, float g, float sigmaJz, float detailParam, float betaHi, float betaSh)
     {
         float d = i - g;
-        // In Local Laplacian Filtering, the remapping is anchored at the local Gaussian reference g:
-        //   d >= 0 (i >= g): a dark (shadow) pixel g surrounded by brighter pixels i -> controlled by betaSh.
-        //                    Compressing this tail (betaSh < 1) reduces downward contrast and LIFTS shadows.
-        //   d <  0 (i <  g): a bright (highlight) pixel g surrounded by darker pixels i -> controlled by betaHi.
-        //                    Compressing this tail (betaHi < 1) reduces upward contrast and RECOVERS highlights.
-        float beta = (d >= 0.0f) ? betaSh : betaHi;
+        // Tone-gate ShadowLift to shadow/lower-midtone g slices and HighlightCompression to bright g slices
+        // so ShadowLift never blows out or dims bright highlights next to HDR speculars (and vice versa).
+        float refJ = GetReferenceWhiteJz();
+        float tSh  = saturate((g - 0.30f * refJ) / (0.45f * refJ));
+        float wSh  = 1.0f - (tSh * tSh * tSh * (tSh * (tSh * 6.0f - 15.0f) + 10.0f));
+        float tHi  = saturate((g - 0.35f * refJ) / (0.45f * refJ));
+        float wHi  = tHi * tHi * tHi * (tHi * (tHi * 6.0f - 15.0f) + 10.0f);
+        float bSh  = max(EdgeToneScale * exp2(-ShadowLift * wSh), 0.05f);
+        float bHi  = max(EdgeToneScale * exp2(-HighlightCompression * wHi), 0.05f);
+        float beta = (d >= 0.0f) ? bSh : bHi;
 
         if (RemappingCurveMode == 0)
         {
@@ -1678,7 +1710,14 @@ namespace FLLF_JzAzBz
         float4 g4 = (float(packIdx * 4) + float4(0.0f, 1.0f, 2.0f, 3.0f)) * jzStep;
         float4 d  = i - g4;
         float4 posMask = step(0.0f, d); // 1.0 where d >= 0, 0.0 where d < 0
-        float4 beta = lerp(betaHi, betaSh, posMask);
+        float  refJ = GetReferenceWhiteJz();
+        float4 tSh  = saturate((g4 - 0.30f * refJ) / (0.45f * refJ));
+        float4 wSh  = 1.0f - (tSh * tSh * tSh * (tSh * (tSh * 6.0f - 15.0f) + 10.0f));
+        float4 tHi  = saturate((g4 - 0.35f * refJ) / (0.45f * refJ));
+        float4 wHi  = tHi * tHi * tHi * (tHi * (tHi * 6.0f - 15.0f) + 10.0f);
+        float4 bSh  = max(EdgeToneScale * exp2(-ShadowLift * wSh), 0.05f);
+        float4 bHi  = max(EdgeToneScale * exp2(-HighlightCompression * wHi), 0.05f);
+        float4 beta = lerp(bHi, bSh, posMask);
         float invSigma = 1.0f / sigmaJz;
 
         if (RemappingCurveMode == 0)
@@ -3061,7 +3100,17 @@ namespace FLLF_JzAzBz
         // Complete collapse: Delta_Jz = L0_out + Expand(O1)
         float expandO1 = ExpandScalar(SampG1, p, int2(_FLLF_W1, _FLLF_H1));
         float deltaJz = (L0_out + expandO1) * FilterBlend;
-        float JzNew = max(JzOrig + deltaJz, 0.0f);
+        float jLin = JzOrig + deltaJz;
+        float JzNew = max(jLin, 0.0f);
+        float nbKnee = clamp(NearBlackProtectionKnee, 0.0f, 0.35f) * GetReferenceWhiteJz();
+        if (nbKnee > 1.0e-5f && deltaJz < 0.0f && JzOrig > 0.0f && jLin < nbKnee)
+        {
+            // Smooth C1 generalized asymptotic floor: J_out = ke * (1 + ex / (s * ke))^-s
+            float ke = min(JzOrig, nbKnee);
+            float ex = max(ke - jLin, 0.0f);
+            float s  = exp2(-clamp(NearBlackRollOffStrength, -1.0f, 1.0f));
+            JzNew = ke * SafePow(1.0f + ex / max(s * ke, 1.0e-12f), -s);
+        }
 
         // Diagnostic visualization modes (pure D65 grayscale mapped to reference white nits)
         if (DiagnosticView == 1)
@@ -3085,7 +3134,7 @@ namespace FLLF_JzAzBz
 
         // Optional TPDF 1-LSB dithering for 8-bit & 10-bit integer swapchains (auto-off for FP16 scRGB)
     #if defined(BUFFER_COLOR_BIT_DEPTH) && ((BUFFER_COLOR_BIT_DEPTH == 8) || (BUFFER_COLOR_BIT_DEPTH == 10))
-        if (EnableOutputDithering && (GetActiveColorSpace() != 2))
+        if (EnableOutputDithering && (GetActiveColorSpace() != 2) && max(rgbOut.r, max(rgbOut.g, rgbOut.b)) > 0.0f)
         {
         #if BUFFER_COLOR_BIT_DEPTH == 10
             const float lsb = 1.0f / 1023.0f;

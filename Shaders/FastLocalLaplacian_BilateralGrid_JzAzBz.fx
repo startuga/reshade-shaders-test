@@ -360,9 +360,9 @@ uniform float EdgeToneScale <
 uniform float HighlightCompression <
     ui_category = "Local Laplacian Filter";
     ui_label = "Highlight Recovery / Compression";
-    ui_tooltip = "Asymmetric large-scale remapping for bright regions above local surround.\n"
-                 "Positive values compress bright highlights locally without dark halos (1.0 = 0.5x, 2.0 = 0.25x slope);\n"
-                 "negative values expand highlight punch.";
+    ui_tooltip = "Zero-crosstalk C2 highlight recovery on the edge-preserving 3D Bilateral Base (B0 > 50% ref white).\n"
+                 "Positive = smoothly recovers bright highlights & HDR speculars without dark halos (0.000 shadow shift);\n"
+                 "Negative = expands highlight punch.";
     ui_type = "slider";
     ui_min = -1.00;
     ui_max = 2.00;
@@ -372,14 +372,42 @@ uniform float HighlightCompression <
 uniform float ShadowLift <
     ui_category = "Local Laplacian Filter";
     ui_label = "Shadow Lift / Deepening";
-    ui_tooltip = "Asymmetric large-scale remapping for dark regions below local surround.\n"
-                 "Positive values lift deep shadows locally without bright halos (1.0 = 0.5x, 2.0 = 0.25x slope);\n"
-                 "negative values deepen shadows.";
+    ui_tooltip = "Zero-crosstalk C2 shadow lift on the edge-preserving 3D Bilateral Base (0 < B0 < 50% ref white).\n"
+                 "Positive = lifts deep shadows without halos, preserving pure 0.0 black and leaving highlights 100% untouched;\n"
+                 "Negative = deepens shadows smoothly.";
     ui_type = "slider";
     ui_min = -1.00;
     ui_max = 2.00;
     ui_step = 0.01;
 > = 0.00;
+
+uniform float NearBlackProtectionKnee <
+    ui_category = "Local Laplacian Filter";
+    ui_label = "Near-Black Soft Floor (Knee)";
+    ui_tooltip = "Smooth C1 asymptotic black-floor damper for negative local-contrast deltas (relative to ref white Jz):\n"
+                 "  0.00 = Off (hard clamp at 0.0 nits)\n"
+                 "  0.15 = Default (~3.1 nits HDR / ~1.9 nits SDR): midtones stay 100% untouched while\n"
+                 "         dark edges roll off smoothly toward zero instead of clipping to 0.000000 nits\n"
+                 "  0.30 = Wider shadow protection cushion. Pure 0.0 game black stays 0.0.";
+    ui_type = "slider";
+    ui_min = 0.00;
+    ui_max = 0.35;
+    ui_step = 0.01;
+> = 0.15;
+
+uniform float NearBlackRollOffStrength <
+    ui_category = "Local Laplacian Filter";
+    ui_label = "Near-Black Roll-Off Strength";
+    ui_tooltip = "Shapes the C1 asymptotic floor curve below the Near-Black Knee (s = 2^-strength):\n"
+                 "  +1.00 = Strongest protection (holds deep shadow texture even under heavy detail boost)\n"
+                 "  +0.50 = Default (balanced zero-crush near-black cushion with crisp dark contrast)\n"
+                 "   0.00 = Pure rational hyperbolic (K / (1 + ex/K))\n"
+                 "  -1.00 = Deeper/crisper falloff approaching exponential.";
+    ui_type = "slider";
+    ui_min = -1.00;
+    ui_max = 1.00;
+    ui_step = 0.05;
+> = 0.50;
 
 uniform int RemappingCurveMode <
     ui_category = "Local Laplacian Filter";
@@ -1705,8 +1733,10 @@ namespace FLLF_BG_JzAzBz
         jzMax       = GetActiveJzCeiling();
         sigmaJz     = max(EdgeSigma * GetReferenceWhiteJz(), 1.0e-4f);
         detailParam = DetailContrast;
-        betaHi      = max(EdgeToneScale * exp2(-HighlightCompression), 0.05f);
-        betaSh      = max(EdgeToneScale * exp2(-ShadowLift), 0.05f);
+        // Large-Scale Contrast (Beta) runs symmetrically in the FLLF pyramid; ShadowLift and
+        // HighlightCompression run with exact 0.000 crosstalk on the edge-preserving 3D Bilateral Base B0.
+        betaHi      = max(EdgeToneScale, 0.05f);
+        betaSh      = betaHi;
     }
 
     float EvalDeltaRemap(float i, float g, float sigmaJz, float detailParam, float betaHi, float betaSh)
@@ -3714,8 +3744,42 @@ namespace FLLF_BG_JzAzBz
             deltaBGBase = anchorJz * (uNew - u);
         }
 
-        float deltaJz = (deltaFLLF + deltaBGMicro + deltaBGBase) * FilterBlend;
-        float JzNew = max(JzOrig + deltaJz, 0.0f);
+        float deltaBGShHi = 0.0f;
+        if (ShadowLift != 0.0f || HighlightCompression != 0.0f)
+        {
+            float refJ  = GetReferenceWhiteJz();
+            float pivot = 0.50f * refJ;
+            float bPos  = max(B0, 0.0f);
+            if (ShadowLift != 0.0f && bPos > 0.0f && bPos < pivot)
+            {
+                // Exact C2-smooth, black-preserving (f(0) == 0), zero-highlight-crosstalk shadow curve on B0
+                float u  = bPos / pivot;
+                float om = 1.0f - u;
+                float a  = clamp(ShadowLift, -1.0f, 2.0f) * 0.75f;
+                deltaBGShHi += pivot * (u * exp(a * om * om * om) - u);
+            }
+            if (HighlightCompression != 0.0f && bPos > pivot)
+            {
+                // Exact C2-smooth, strictly monotonic, zero-shadow-crosstalk highlight recovery on B0
+                float t      = bPos - pivot;
+                float span   = 0.50f * refJ;
+                float betaHi = max(exp2(-HighlightCompression), 0.05f);
+                deltaBGShHi += (betaHi - 1.0f) * (t - span * SafeTanh(t / span));
+            }
+        }
+
+        float deltaJz = (deltaFLLF + deltaBGMicro + deltaBGBase + deltaBGShHi) * FilterBlend;
+        float jLin = JzOrig + deltaJz;
+        float JzNew = max(jLin, 0.0f);
+        float nbKnee = clamp(NearBlackProtectionKnee, 0.0f, 0.35f) * GetReferenceWhiteJz();
+        if (nbKnee > 1.0e-5f && deltaJz < 0.0f && JzOrig > 0.0f && jLin < nbKnee)
+        {
+            // Smooth C1 generalized asymptotic floor: J_out = ke * (1 + ex / (s * ke))^-s
+            float ke = min(JzOrig, nbKnee);
+            float ex = max(ke - jLin, 0.0f);
+            float s  = exp2(-clamp(NearBlackRollOffStrength, -1.0f, 1.0f));
+            JzNew = ke * SafePow(1.0f + ex / max(s * ke, 1.0e-12f), -s);
+        }
 
         if (DiagnosticView == 1)
         {
@@ -3737,7 +3801,7 @@ namespace FLLF_BG_JzAzBz
         float3 rgbOut = ReconstructColorToBackBuffer(origPixel.rgb, jabA.rgb, JzNew);
 
     #if defined(BUFFER_COLOR_BIT_DEPTH) && ((BUFFER_COLOR_BIT_DEPTH == 8) || (BUFFER_COLOR_BIT_DEPTH == 10))
-        if (EnableOutputDithering && (GetActiveColorSpace() != 2))
+        if (EnableOutputDithering && (GetActiveColorSpace() != 2) && max(rgbOut.r, max(rgbOut.g, rgbOut.b)) > 0.0f)
         {
         #if BUFFER_COLOR_BIT_DEPTH == 10
             const float lsb = 1.0f / 1023.0f;
