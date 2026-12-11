@@ -25,7 +25,8 @@
 //             partition-of-unity Color Slice (R/Y/G/C/B/M), constant-luminance Split Toning, and
 //             ACES 2.0-style highlight path-to-white chroma roll-off.
 //   Stage 5 — Optional Perceptual HDR Peak Tone Mapping (Exact Bypass When Off):
-//             ITU-R BT.2390 Cubic Hermite EETF or ACES 2.0-style Michaelis-Menten J-only tone scale.
+//             ITU-R BT.2390 Cubic Hermite EETF, ACES 2.0-style Michaelis-Menten J-only tone scale,
+//             or C-Infinity Anchored Shoulder (zero shadow/midtone shift, 0.00 deg perceptual hue error).
 //   Stage 6 — Exact Volumetric Constant-(J', h) 12-Iteration Adaptive Soft-Knee Gamut Mapping
 //             (0 LSB shift on unchanged primaries; Rec.709 / Display P3 / Rec.2020 / Unrestricted scRGB),
 //             stabilized output encoding + zero-mean TPDF 8/10-bit dithering + Studio HDR Diagnostics.
@@ -450,9 +451,12 @@ uniform int ToneMappingMode <
                  "ITU-R BT.2390 Hermite EETF: Official broadcast HDR mastering roll-off in perceptual PQ\n"
                  "  intensity with C1 knee KS = 1.5*maxLum - 0.5 (preserves hue & 1:1 shadows/midtones).\n"
                  "ACES 2.0 Michaelis-Menten (J-Only): Smooth C-infinity rational perceptual tone scale\n"
-                 "  pinned strictly at 18% mid-gray with zero notorious-six hue skews.";
+                 "  pinned strictly at 18% mid-gray with zero notorious-six hue skews.\n"
+                 "C-Infinity Anchored Shoulder (Perceptual): Flat-join C-infinity highlight shoulder\n"
+                 "  pinned 100% untouched <= 18% gray (~99% paper white preserved at 1000n HDR) with\n"
+                 "  infinite-order smoothness and exact 0.00 deg CAM16-UCS / JzAzBz hue preservation.";
     ui_type = "combo";
-    ui_items = "Off (Exact Bypass)\0ITU-R BT.2390 Hermite EETF (Perceptual)\0ACES 2.0 Michaelis-Menten (J-Only Perceptual)\0";
+    ui_items = "Off (Exact Bypass)\0ITU-R BT.2390 Hermite EETF (Perceptual)\0ACES 2.0 Michaelis-Menten (J-Only Perceptual)\0C-Infinity Anchored Shoulder (Perceptual)\0";
 > = 0;
 
 uniform float SourcePeakNits <
@@ -490,6 +494,19 @@ uniform float ToneMapMidSlope <
     ui_max = 1.35;
     ui_step = 0.01;
 > = 1.00;
+
+uniform float CInfinityShoulderStrength <
+    ui_category = "6. Perceptual HDR Tone Mapping";
+    ui_category_closed = true;
+    ui_label = "Shoulder Compression (C-Infinity Mode)";
+    ui_tooltip = "Controls highlight roll-off onset above 18% middle gray for C-Infinity Anchored Shoulder\n"
+                 "(1.00 = tightest paper-white preservation; 1.50 = balanced PsychoV31 default;\n"
+                 "2.00-4.00 = softer, earlier highlight compression). Exact 1:1 identity <= 18% gray.";
+    ui_type = "slider";
+    ui_min = 1.00;
+    ui_max = 4.00;
+    ui_step = 0.05;
+> = 1.50;
 
 // -------------------------------------------------------------------------------------------------
 // Category 7: Gamut Mapping, Output & SDR/HDR Calibration
@@ -1736,7 +1753,7 @@ namespace PhysicalHDR_Grade
                 }
                 yOut = StabilizedPQInverseChannel(e2 * pqSrcMax, PQ_INV_M2, PQ_ZERO_FLOOR);
             }
-            else
+            else if (ToneMappingMode == 2)
             {
                 // ACES 2.0-style Michaelis-Menten rational perceptual tone scale pinned strictly at 18% gray
                 float yMid = 0.18f * refNits;
@@ -1747,6 +1764,23 @@ namespace PhysicalHDR_Grade
                 float f = (m * xg) / (xg + (m - 1.0f));
                 yOut = f * yMid;
                 outToneRoll = saturate((yNits - refNits) / max(yTarget * 2.0f, 100.0f));
+            }
+            else
+            {
+                // C-Infinity Anchored Shoulder (flat-join roll-off pinned strictly <= 18% middle gray)
+                // Leaves shadows & lower midtones 100% mathematically untouched while asymptotically
+                // approaching TargetDisplayPeakNits with infinite-order smoothness and 0.00 deg hue error.
+                float yAnchor = min(0.18f * refNits, yTarget * 0.5f);
+                float shoulderRange = max(yTarget - yAnchor, 1.0e-4f);
+                float d = max(yNits - yAnchor, 0.0f);
+                if (d > 1.0e-6f)
+                {
+                    float comp = max(CInfinityShoulderStrength, 1.0f);
+                    float invPos = min(shoulderRange / max(comp * d, 1.0e-12f), 80.0f);
+                    float flatWeight = exp2(-invPos);
+                    yOut = yAnchor + shoulderRange * (d / max(d * flatWeight + shoulderRange, 1.0e-12f));
+                    outToneRoll = saturate(1.0f - (yOut / max(yNits, 1.0e-6f)));
+                }
             }
 
             resL = LuminanceNitsToPerceptualL(yOut, refNits, fl, aw);
@@ -2320,6 +2354,8 @@ namespace PhysicalHDR_Grade
         // Stage 6: Resolve Target Limiting Gamut & Execute 12-Iteration Adaptive Gamut Mapping
         int limGamut = (TargetGamutOverride > 0) ? TargetGamutOverride : ((cs == 1) ? 1 : 3);
         float maxNits = (cs == 1) ? max(SDRWhiteNits, 1.0f) : ((cs == 4) ? max(HLGPeakNits, 100.0f) : 10000.0f);
+        if (ToneMappingMode != 0)
+            maxNits = min(maxNits, max(TargetDisplayPeakNits, 80.0f));
 
         float3x3 matXYZToTarget;
         float3x3 matTargetToXYZ;
